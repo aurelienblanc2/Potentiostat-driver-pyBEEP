@@ -1,6 +1,6 @@
 import minimalmodbus
-import logging
 from typing import List
+import logging
 
 logger = logging.getLogger(__name__)
 

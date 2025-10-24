@@ -6,7 +6,7 @@ from pyBEEP.measurement_modes.waveform_outputs import (
     CyclicPotenOutput,
     EisPotenOutput,
 )
-from pyBEEP.utils.constants import POINT_INTERVAL, POINT_INTERVAL_EIS
+from pyBEEP.utils.constants import POINT_INTERVAL
 
 
 def constant_waveform(potential: float, duration: float) -> PotenOutput:
@@ -183,8 +183,8 @@ def eis_sweep(
             - point_per_decade (int): Number of frequency analyzed by decade
     """
 
-    time = np.arange(0, 1, POINT_INTERVAL_EIS)
-    applied_potential = np.arange(0, 1, POINT_INTERVAL_EIS)
+    time = np.arange(0, 1, POINT_INTERVAL)
+    applied_potential = np.arange(0, 1, POINT_INTERVAL)
 
     return EisPotenOutput(
         applied_potential=applied_potential,

@@ -7,8 +7,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import _csv
 
-from pyBEEP.utils.constants import POINT_INTERVAL, POINT_INTERVAL_EIS
-from pyBEEP.measurement_modes.waveforms_pot import EisPotenOutput
+from pyBEEP.utils.constants import POINT_INTERVAL
 
 logger = logging.getLogger(__name__)
 
@@ -39,24 +38,14 @@ class DataLogger:
         self.filepath = filepath
         self.waveform = waveform
         self.metadata_keys = list(waveform.model_fields.keys())
-
-        if isinstance(waveform, EisPotenOutput):
-            self.potentiostat_sampling = POINT_INTERVAL
-        else:
-            self.potentiostat_sampling = POINT_INTERVAL_EIS
-
         if sampling_interval is not None:
-            if sampling_interval < self.potentiostat_sampling:
+            if sampling_interval < POINT_INTERVAL:
                 logger.warning(
                     "Introduced sampling interval is bellow maximum BEEP resolution\n"
                 )
-                logger.warning(
-                    f"Sampling interval changed to: {self.potentiostat_sampling} s"
-                )
-                sampling_interval = self.potentiostat_sampling
-            self.reducing_factor = int(
-                round(sampling_interval / self.potentiostat_sampling)
-            )
+                logger.warning(f"Sampling intervalas changed to: {POINT_INTERVAL} s")
+                sampling_interval = POINT_INTERVAL
+            self.reducing_factor = int(round(sampling_interval / POINT_INTERVAL))
         else:
             self.reducing_factor = 1
         logger.info(f"Reducing factor applied: {self.reducing_factor}")
@@ -111,10 +100,9 @@ class DataLogger:
         new_idx = data_idx + n
         measured = np.array(
             buffer
-        )  # shape (N, 3) = [Current (A), Potential (V). Time (s)]
+        )  # shape (N, 2) = [Current (A), Potential (V)] or (N, 3) = [Freq (Hz), Re(Z), Im(Z)]
         current = measured[:, 0].reshape(-1, 1)
         potential = measured[:, 1].reshape(-1, 1)
-        time = measured[:, 2].reshape(-1, 1)
 
         skip_keys = {
             "current_steps",
@@ -141,7 +129,6 @@ class DataLogger:
         )
         potential = potential[:min_len]
         current = current[:min_len]
-        time = time[:min_len]
         exp_num = np.ones((min_len, 1), dtype=int)
         for k in metadata:
             metadata[k] = metadata[k][:min_len]
@@ -150,15 +137,18 @@ class DataLogger:
         ordered_cols = []
         col_names = []
         if "start_freq" in self.metadata_keys:
+            imp_im = measured[:, 2].reshape(-1, 1)
+            imp_im = imp_im[:min_len]
             ordered_cols.append(current)
             col_names.append("Frequency (Hz)")
             ordered_cols.append(potential)
             col_names.append("Impedance Re")
-            ordered_cols.append(time)
+            ordered_cols.append(imp_im)
             col_names.append("Impedance Im")
         else:
-            ordered_cols.append(time)
-            col_names.append("Time (s)")
+            if "time" in metadata:
+                ordered_cols.append(metadata.pop("time"))
+                col_names.append("Time (s)")
             ordered_cols.append(potential)
             col_names.append("Potential (V)")
             ordered_cols.append(current)
@@ -171,9 +161,6 @@ class DataLogger:
                 col_names.append("Step")
             ordered_cols.append(exp_num)
             col_names.append("Exp")
-            if "time" in metadata:
-                ordered_cols.append(metadata.pop("time"))
-                col_names.append("Applied Time (s)")
             if "applied_potential" in metadata:
                 ordered_cols.append(metadata.pop("applied_potential"))
                 col_names.append("Applied potential (V)")

@@ -17,11 +17,11 @@ os.makedirs(folder, exist_ok=True)
 eis_file = os.path.join(folder, "test_EIS.csv")
 
 eis_params = {
-    "start_freq": 1000,
-    "end_freq": 10,
-    "dc_potential": 5,
-    "perturbation_potential": 0.01,
-    "point_per_decade": 10,
+    "start_freq": 10000,  # in Hz
+    "end_freq": 10,  # in Hz
+    "dc_potential": 0,  # in V (Tested with 0V for now)
+    "perturbation_potential": 1,  # in V (Tested with 1V for now)
+    "point_per_decade": 10,  # Number of frequency to evaluate per decade
 }
 controller.apply_measurement(
     mode="EIS",

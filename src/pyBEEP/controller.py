@@ -3,6 +3,7 @@ import numpy as np
 import queue
 import threading
 import logging
+import time
 import serial.tools.list_ports
 from time import monotonic_ns
 from typing import Callable, Any
@@ -266,8 +267,6 @@ class PotentiostatController:
             self.device.send_command(CMD["FIFO_START"], 1)
         if eis_start:
             self.device.send_command(CMD["EIS_START"], 1)
-        else:
-            self.device.send_command(CMD["EIS_START"], 0)
 
         self.device.send_command(CMD["SET_SWITCH"], 1)
 
@@ -371,11 +370,18 @@ class PotentiostatController:
                     tia_gain=tia_gain,
                 )
             case "POT":
-                write_func = partial(
-                    self._read_write_data_pid_inactive,
-                    waveform=waveform,
-                    tia_gain=tia_gain,
-                )
+                if isinstance(waveform, EisPotenOutput):
+                    write_func = partial(
+                        self._read_write_data_pid_inactive_eis,
+                        waveform=waveform,
+                        tia_gain=tia_gain,
+                    )
+                else:
+                    write_func = partial(
+                        self._read_write_data_pid_inactive,
+                        waveform=waveform,
+                        tia_gain=tia_gain,
+                    )
             case "OCP":
                 write_func = partial(
                     self._read_write_ocp, waveform=waveform, tia_gain=tia_gain
@@ -441,6 +447,7 @@ class PotentiostatController:
             "rd_err_cnt": 0,
             "wr_dly_st": 0,
             "rd_dly_st": 0,
+            "rx_tx_reg": 0,
             "wr_tx_reg": 0,
             "rd_tx_reg": 0,
             "transmission_st": monotonic_ns(),
@@ -454,7 +461,7 @@ class PotentiostatController:
             rd_data = self._read_operation(st, params, n_register)
             if rd_data:
                 rd_list = convert_uint16_to_float32(rd_data)
-                rd_list = np.reshape(rd_list, (-1, 3))
+                rd_list = np.reshape(rd_list, (-1, 2))
                 data_queue.put(rd_list)
                 params["rd_tx_reg"] += len(rd_list)
                 params["rd_err_cnt"] = 0
@@ -462,7 +469,10 @@ class PotentiostatController:
         self._teardown_measurement()
         total_time_ns = monotonic_ns() - global_start_ns
         result_tm = total_time_ns / 1e9
-        logger.info(f"\nTotal transmission time {result_tm:3.4} s\n")
+        data_rate = (2 * params["rx_tx_reg"]) / result_tm
+        logger.info(
+            f"\nTotal transmission time {result_tm:3.4} s, data rate {(data_rate / 1000):3.4} KBytes/s.\n"
+        )
         logger.info(f"Failed reading: {params['rd_err_cnt']}")
 
     def _read_write_data_pid_active(
@@ -506,6 +516,7 @@ class PotentiostatController:
             "rd_err_cnt": 0,
             "wr_dly_st": 0,
             "rd_dly_st": 0,
+            "rx_tx_reg": 0,
             "wr_tx_reg": 0,
             "rd_tx_reg": 0,
             "transmission_st": monotonic_ns(),
@@ -535,7 +546,7 @@ class PotentiostatController:
                 rd_data = self._read_operation(st, params, n_register)
                 if rd_data:
                     rd_list = convert_uint16_to_float32(rd_data)
-                    rd_list = np.reshape(rd_list, (-1, 3))
+                    rd_list = np.reshape(rd_list, (-1, 2))
                     data_queue.put(rd_list)
                     params["rd_tx_reg"] += len(rd_list)
                     params["rd_err_cnt"] = 0
@@ -544,7 +555,10 @@ class PotentiostatController:
 
         total_time_ns = monotonic_ns() - global_start_ns
         result_tm = total_time_ns / 1e9
-        logger.info(f"\nTotal transmission time {result_tm:3.4} s\n")
+        data_rate = (2 * params["rx_tx_reg"]) / result_tm
+        logger.info(
+            f"\nTotal transmission time {result_tm:3.4} s, data rate {(data_rate / 1000):3.4} KBytes/s.\n"
+        )
         logger.info(f"Failed writing: {params['wr_err_cnt']}")
         logger.info(f"Failed reading: {params['rd_err_cnt']}")
         logger.info(
@@ -555,6 +569,130 @@ class PotentiostatController:
         self,
         data_queue: Queue,
         waveform: PotenOutput,
+        tia_gain: int | None = 0,
+        n_register: int = 120,
+    ) -> None:
+        """
+        Perform a measurement using standard voltage-controlled mode. The function handles writing
+        commands of the commands to the potentiostat, given the current steps given, and reading of
+        the potentiostat adc output data, which is added to a queue.
+
+         Args:
+            data_queue (Queue): Queue to which acquired data is pushed.
+            waveform (PotenOutput): Array of potential values to be applied over time.
+            tia_gain (int | None): TIA gain setting for measurement.
+            n_register (int): Number of data words to read per register operation.
+
+        Raises:
+            minimalmodbus.SlaveReportedException: If serial communication with the potentiostat fails repeatedly.
+
+        Behaviour:
+           - The Transimpedance amplifier gain (TIA_GAIN) is initialized to the specified resistance and the FIFO
+             is cleared and switch on.
+           - The writing and reading of data is performed in a loop until all the data list created is sent.
+             In this loop, a try-except clause is used for both writing and reading. No delays for writing or reading
+             are applied, it will always keep trying to send and read data. Once all input voltage list is consumed,
+             it will attempt to read the FIFO 3 more times, to make sure all data is collected.
+           - When reading, the output data is converted back from uint16 to np.float32 and added to 'data_queue'.
+           - The 'data_queue' consist of a np.ndarray: A numpy array where each element is a pair of float values:
+             [potential (in V), current (in A)]
+           - Once the measurement is finished, potentiostat is switched off and adc_data list is returned.
+
+        Notes:
+           - Select the TIA_GAIN carefully according to your expected potential range of the reaction. If the gain
+             is higher than needed (lower resistance), a higher noise level will be assumed unnecessarily. But if the
+             gain is set too low (higher resistance), the desired potential might not be reached.
+           - Unexpected behaviour is sometimes observed in first iterations of the while loop: number of reading
+             operations is sometimes lower than writing operations. This was solved by (1) eliminating delays on
+             reading and writing attempts, and (2) Adding 3 extra attempt after writing finishes to try to not leave
+             any unread data in the FIFO. Still issues arise if measurements last less than 1s.
+        """
+
+        params = {
+            "busy_dly_ns": BUSSY_DLAY_NS,
+            "wr_err_cnt": 0,
+            "rd_err_cnt": 0,
+            "wr_dly_st": 0,
+            "rd_dly_st": 0,
+            "rx_tx_reg": 0,
+            "wr_tx_reg": 0,
+            "rd_tx_reg": 0,
+            "transmission_st": monotonic_ns(),
+        }
+
+        # Generate numpy array to send
+        y_bytes = waveform.applied_potential.tobytes(order="C")
+        write_list = np.frombuffer(y_bytes, np.uint16)
+        logger.debug(f"Write list element count {len(write_list)}.")
+        n_items = len(write_list)
+        logger.info(f"Total items to write: {n_items} uint16, {n_items // 2} float32,")
+        for i in waveform.model_fields:
+            value = getattr(waveform, i)
+            logger.debug(f"Waveform {i}: {value.shape}, {value.dtype}")
+            logger.debug(f"Waveform {i} first 10 values: {value[:10]}")
+        logger.debug(f"Write list first 10 values: {write_list[:10]}")
+
+        self._setup_measurement(tia_gain=tia_gain, clear_fifo=True, fifo_start=True)
+        # TODO : TO avoid transitional effect we init with the first value and wait one second => assess impact of this modification
+        data = write_list[0:2].tolist()
+        self.device.write_data(REG_WRITE_ADDR_POT, data)
+        time.sleep(1)
+
+        # Send and collect data
+        i = 0
+        params["transmission_st"] = monotonic_ns()
+
+        post_read_attempts = 0
+        while (post_read_attempts < 3) or (
+            (params["rd_tx_reg"] / params["wr_tx_reg"] / 2) < 1.0
+        ):
+            st = monotonic_ns()
+            if i < n_items:  # Writing
+                data = write_list[i : i + n_register].tolist()
+                try:
+                    if (st - params["wr_dly_st"] * 0) > params["busy_dly_ns"]:
+                        self.device.write_data(REG_WRITE_ADDR_POT, data)
+                        params["wr_err_cnt"] = 0
+                        params["wr_tx_reg"] += n_register
+                        i += n_register
+                except Exception as e:
+                    params["wr_dly_st"] = monotonic_ns()
+                    params["wr_err_cnt"] += 1
+                    if params["wr_err_cnt"] > 10:
+                        logger.error(
+                            f"Writing errors exceeded the limit, potentiostat not responding. Last error: {e}"
+                        )
+                        raise
+            # We need read two times for each write time because adc push two values to FIFO
+            for _ in range(0, 2):
+                rd_data = self._read_operation(st, params, n_register)
+                if rd_data:
+                    rd_list = convert_uint16_to_float32(rd_data)
+                    rd_list = np.reshape(rd_list, (-1, 2))
+                    data_queue.put(rd_list)
+                    params["rd_tx_reg"] += len(rd_data)
+                    params["rd_err_cnt"] = 0
+            if i >= n_items:
+                post_read_attempts += 1
+
+        self._teardown_measurement()
+
+        result_tm = (monotonic_ns() - params["transmission_st"]) / 1e9
+        data_rate = (2 * params["rx_tx_reg"]) / result_tm
+        logger.info(
+            f"\nTotal transmission time {result_tm:3.4} s, data rate {(data_rate / 1000):3.4} KBytes/s.\n"
+        )
+        logger.info(
+            f"Send: {params['wr_tx_reg']}, Read: {params['rd_tx_reg']}, Read/Sent/2: {params['rd_tx_reg'] / params['wr_tx_reg'] / 2}\n"
+        )
+        logger.info(
+            f"Actual points expected to read: {2 * params['wr_tx_reg']}, actual read: {params['rd_tx_reg']}, extra read operations: {int((params['rd_tx_reg'] - params['wr_tx_reg'] * 2) / 120)}\n"
+        )
+
+    def _read_write_data_pid_inactive_eis(
+        self,
+        data_queue: Queue,
+        waveform: EisPotenOutput,
         tia_gain: int | None = 0,
         n_register: int = 120,
     ) -> None:
@@ -605,122 +743,51 @@ class PotentiostatController:
             "transmission_st": monotonic_ns(),
         }
 
-        if not isinstance(waveform, EisPotenOutput):
-            # Generate numpy array to send
-            y_bytes = waveform.applied_potential.tobytes(order="C")
-            write_list = np.frombuffer(y_bytes, np.uint16)
-            logger.debug(f"Write list element count {len(write_list)}.")
-            n_items = len(write_list)
-            logger.info(
-                f"Total items to write: {n_items} uint16, {n_items // 2} float32,"
-            )
+        target = np.array(
+            [
+                waveform.start_freq,
+                waveform.end_freq,
+                waveform.dc_potential,
+                waveform.perturbation_potential,
+            ],
+            dtype=np.float32,
+        ).tobytes(order="C")
 
-            for i in waveform.model_fields:
-                value = getattr(waveform, i)
-                logger.debug(f"Waveform {i}: {value.shape}, {value.dtype}")
-                logger.debug(f"Waveform {i} first 10 values: {value[:10]}")
-            logger.debug(f"Write list first 10 values: {write_list[:10]}")
+        target = np.frombuffer(target, np.uint16).tolist()
+        target.append(waveform.point_per_decade)
 
-            self._setup_measurement(
-                tia_gain=tia_gain, clear_fifo=True, fifo_start=True, eis_start=False
-            )
+        self.device.write_data(
+            REG_WRITE_ADDR_CMD, [CMD["EIS_CFG"]] + target
+        )  # Send data
 
-            # Send and collect data
-            i = 0
-            params["transmission_st"] = monotonic_ns()
+        # TODO : TO avoid transitional effect we init with the first value and wait one second => assess impact of this modification
+        y_bytes = np.array([waveform.dc_potential], dtype=np.float32).tobytes(order="C")
+        write_list = np.frombuffer(y_bytes, np.uint16)
+        data = write_list.tolist()
+        self._setup_measurement(tia_gain=tia_gain, clear_fifo=True, fifo_start=True)
+        self.device.write_data(REG_WRITE_ADDR_POT, data)
+        time.sleep(1)
 
-            current_time = 0
-            final_time = waveform.time[-1]
-            b_first = 0
-            time_init = 0
+        self._setup_measurement(tia_gain=tia_gain, clear_fifo=True, eis_start=True)
 
-            while current_time < final_time:
-                st = monotonic_ns()
+        current_freq = waveform.start_freq
+        while current_freq >= waveform.end_freq:
+            st = monotonic_ns()
+            rd_data = self._read_operation2(st, params, n_register)
+            if rd_data:
+                rd_list = convert_uint16_to_float32(rd_data)
+                rd_list = np.reshape(rd_list, (-1, 3))
+                freq = rd_list[:, 0]
+                current_freq = freq[-1]
+                if current_freq < waveform.end_freq:
+                    rd_list = rd_list[freq >= waveform.end_freq, :]
+                data_queue.put(rd_list)
+                params["rd_tx_reg"] += len(rd_data)
+                params["rd_err_cnt"] = 0
 
-                if i < n_items:  # Writing
-                    data = write_list[i : i + n_register].tolist()
-                    try:
-                        if (st - params["wr_dly_st"] * 0) > params["busy_dly_ns"]:
-                            self.device.write_data(REG_WRITE_ADDR_POT, data)
-                            params["wr_err_cnt"] = 0
-                            params["wr_tx_reg"] += n_register
-                            i += n_register
-                    except Exception as e:
-                        params["wr_dly_st"] = monotonic_ns()
-                        params["wr_err_cnt"] += 1
-                        if params["wr_err_cnt"] > 10:
-                            logger.error(
-                                f"Writing errors exceeded the limit, potentiostat not responding. Last error: {e}"
-                            )
-                            raise
+        self._teardown_measurement()
 
-                rd_data = self._read_operation(st, params, n_register)
-                if rd_data:
-                    rd_list = convert_uint16_to_float32(rd_data)
-                    rd_list = np.reshape(rd_list, (-1, 3))
-                    time = rd_list[:, 2]
-
-                    if b_first == 0:
-                        time_init = time[0]
-                        b_first = 1
-
-                    time = (time - time_init) / 1000 / 1000  # Conversion from us to s
-                    current_time = time[-1]
-                    rd_list_update = rd_list.copy()
-                    rd_list_update[:, 2] = time
-
-                    data_queue.put(rd_list_update)
-                    params["rd_tx_reg"] += len(rd_data)
-                    params["rd_err_cnt"] = 0
-
-            self._teardown_measurement()
-
-            result_tm = (monotonic_ns() - params["transmission_st"]) / 1e9
-            logger.info(f"\nTotal transmission time {result_tm:3.4} s\n")
-            logger.info(
-                f"Send: {params['wr_tx_reg']}, Read: {params['rd_tx_reg']}, Read/Sent/2: {params['rd_tx_reg'] / params['wr_tx_reg'] / 2}\n"
-            )
-            logger.info(
-                f"Actual points expected to read: {2 * params['wr_tx_reg']}, actual read: {params['rd_tx_reg']}, extra read operations: {int((params['rd_tx_reg'] - params['wr_tx_reg'] * 2) / 120)}\n"
-            )
-        else:
-            target = np.array(
-                [
-                    waveform.start_freq,
-                    waveform.end_freq,
-                    waveform.dc_potential,
-                    waveform.perturbation_potential,
-                ],
-                dtype=np.float32,
-            ).tobytes(order="C")
-            target = np.frombuffer(target, np.uint16).tolist()
-            target.append(waveform.point_per_decade)
-            self.device.write_data(
-                REG_WRITE_ADDR_CMD, [CMD["EIS_CFG"]] + target
-            )  # Send data
-
-            self._setup_measurement(
-                tia_gain=tia_gain, clear_fifo=True, fifo_start=True, eis_start=True
-            )
-
-            current_freq = waveform.start_freq
-            while current_freq > waveform.end_freq:
-                st = monotonic_ns()
-                rd_data = self._read_operation2(st, params, n_register)
-                if rd_data:
-                    rd_list = convert_uint16_to_float32(rd_data)
-                    rd_list = np.reshape(rd_list, (-1, 3))
-                    freq = rd_list[:, 0]
-                    current_freq = freq[-1]
-                    if current_freq < waveform.end_freq:
-                        rd_list = rd_list[freq >= waveform.end_freq, :]
-                    data_queue.put(rd_list)
-                    params["rd_tx_reg"] += len(rd_data)
-                    params["rd_err_cnt"] = 0
-
-            self._teardown_measurement()
-
-            logger.info(f"Read: {params['rd_tx_reg']}\n")
+        logger.info(f"Read: {params['rd_tx_reg']}\n")
 
 
 def connect_to_potentiostat():
@@ -733,7 +800,7 @@ def connect_to_potentiostat():
 
     for port in ports:
         if (port.vid == 2022) and (port.pid == 22099):
-            device = PotentiostatDevice(port=port.name, address=1)
+            device = PotentiostatDevice(port=port.device, address=1)
             break
 
     if device is None:
@@ -758,10 +825,10 @@ def connect_to_potentiostats():
     for port in ports:
         if (port.vid == 2022) and (port.pid == 22099):
             try:
-                device = PotentiostatDevice(port=port.name, address=1)
+                device = PotentiostatDevice(port=port.device, address=1)
                 list_controller.append(PotentiostatController(device=device))
             except ConnectionError:
-                print(f"Failed to connect to {port.name}")
+                print(f"Failed to connect to {port.device}")
 
     if len(list_controller) == 0:
         raise ConnectionError(
